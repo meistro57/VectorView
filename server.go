@@ -745,57 +745,40 @@ func (s *server) handleSemanticSearch(w http.ResponseWriter, r *http.Request) {
 
 	requestedProvider := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("provider")))
 	requestedModel := strings.TrimSpace(r.URL.Query().Get("model"))
-
-	provider := requestedProvider
-	model := requestedModel
-
-	detectedProvider, detectedModel, detectedDims := s.q.detectCollectionEmbedding(r.Context(), targetCollection)
-
-	if provider == "" || provider == "auto" {
-		if detectedProvider != "" {
-			provider = detectedProvider
-		} else if s.semanticProvider != "" && s.semanticProvider != "auto" {
-			provider = s.semanticProvider
-		} else {
-			if detectedDims == 3072 {
-				provider = "openrouter"
-			} else if detectedDims == 1536 {
-				provider = "openai"
-			} else {
-				provider = "ollama"
-			}
+	requestedDims := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("dimensions")); raw != "" {
+		parsed, parseErr := strconv.Atoi(raw)
+		if parseErr != nil || parsed <= 0 {
+			writeJSONError(w, http.StatusBadRequest, errCodeBadRequest, "dimensions must be a positive integer")
+			return
 		}
+		requestedDims = parsed
 	}
 
-	if model == "" {
-		if detectedModel != "" && (requestedProvider == "" || requestedProvider == "auto" || requestedProvider == detectedProvider) {
-			model = detectedModel
-		} else {
-			switch provider {
-			case "openrouter":
-				model = s.openrouterModel
-			case "openai":
-				model = s.openaiModel
-			default:
-				model = s.embedModel
-			}
-		}
+	plan := s.embeddingPlanFor(r.Context(), targetCollection, requestedProvider, requestedModel, requestedDims)
+	if err := s.embeddingReadinessError(plan); err != nil {
+		writeServerError(w, http.StatusBadGateway, errCodeProvider, err.Error(), err)
+		return
 	}
 
 	var embedding []float64
-	switch provider {
-	case "openrouter":
-		embedding, err = embedQueryWithOpenRouter(r.Context(), s.openrouterBaseURL, s.openrouterKey, model, queryStr, detectedDims)
-	case "openai":
-		embedding, err = embedQueryWithOpenAI(r.Context(), s.openaiBaseURL, s.openaiKey, model, queryStr, detectedDims)
-	case "ollama", "":
-		embedding, err = embedQueryWithOllama(r.Context(), s.ollamaURL, model, queryStr)
+	switch plan.Provider {
+	case embedProviderOpenRouter:
+		embedding, err = embedQueryWithOpenRouter(r.Context(), s.openrouterBaseURL, s.openrouterKey, plan.Model, queryStr, plan.Dims)
+	case embedProviderOpenAI:
+		embedding, err = embedQueryWithOpenAI(r.Context(), s.openaiBaseURL, s.openaiKey, plan.Model, queryStr, plan.Dims)
+	case embedProviderOllama, "":
+		embedding, err = embedQueryWithOllama(r.Context(), s.ollamaURL, plan.Model, queryStr)
 	default:
-		writeJSONError(w, http.StatusBadRequest, errCodeBadRequest, fmt.Sprintf("unsupported semantic provider: %s", provider))
+		writeJSONError(w, http.StatusBadRequest, errCodeBadRequest, fmt.Sprintf("unsupported semantic provider: %s", plan.Provider))
 		return
 	}
 	if err != nil {
 		writeServerError(w, http.StatusBadGateway, errCodeProvider, "embedding provider failed", err)
+		return
+	}
+	if err := validateEmbeddingDims(plan, targetCollection, len(embedding)); err != nil {
+		writeServerError(w, http.StatusBadGateway, errCodeProvider, err.Error(), err)
 		return
 	}
 
@@ -827,7 +810,7 @@ func (s *server) handleSemanticSearch(w http.ResponseWriter, r *http.Request) {
 		writeServerError(w, http.StatusInternalServerError, errCodeQdrant, "failed to decode the semantic search response", err)
 		return
 	}
-	keySemantic := fmt.Sprintf("semantic:%s:%s:%s:%d:%s:%q", targetCollection, provider, model, limit, vectorName, queryStr)
+	keySemantic := fmt.Sprintf("semantic:%s:%s:%s:%d:%d:%s:%q", targetCollection, plan.Provider, plan.Model, plan.Dims, limit, vectorName, queryStr)
 	workerCtx := context.WithoutCancel(r.Context())
 	resp, err := s.flights.do(keySemantic, func() (PointsResponse, error) {
 		return runProjectionOnPoints(workerCtx, s.python, searchRes.Result, projectionMethod, vectorName)
@@ -836,6 +819,7 @@ func (s *server) handleSemanticSearch(w http.ResponseWriter, r *http.Request) {
 		writeProjectionError(w, err)
 		return
 	}
+	resp.Embedding = &EmbeddingMeta{Provider: plan.Provider, Model: plan.Model, Dimensions: len(embedding)}
 	if sourceCollection != targetCollection {
 		log.Printf("cross-collection semantic search: source=%s target=%s q=%q hits=%d", sourceCollection, targetCollection, queryStr, len(resp.Points))
 	}

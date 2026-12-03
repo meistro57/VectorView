@@ -371,9 +371,16 @@ type PointsResponse struct {
 	Points       []PointData     `json:"points"`
 	Total        int             `json:"total"`
 	Projection   *ProjectionMeta `json:"projection,omitempty"`
+	Embedding    *EmbeddingMeta  `json:"embedding,omitempty"`
 	Incremental  bool            `json:"incremental,omitempty"`
 	AppendFrom   int             `json:"append_from,omitempty"`
 	CachedResult bool            `json:"cached_result,omitempty"`
+}
+
+type EmbeddingMeta struct {
+	Provider   string `json:"provider"`
+	Model      string `json:"model"`
+	Dimensions int    `json:"dimensions"`
 }
 
 type ProjectionMeta struct {
@@ -1158,7 +1165,7 @@ func embedQueryWithOpenRouter(ctx context.Context, openrouterURL, apiKey, model,
 	}
 	model = strings.TrimSpace(model)
 	if model == "" {
-		model = "google/gemini-embedding-2-preview"
+		model = "google/gemini-embedding-2"
 	}
 	base := strings.TrimRight(strings.TrimSpace(openrouterURL), "/")
 	if base == "" {

@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- Gemini Embedding 2 through OpenRouter is now a first-class query embedder. Auto mode resolves the provider per collection (request override → `VECTORVIEW_SEMANTIC_PROVIDER` → payload metadata → dimensions), pins the OpenRouter `dimensions` field to the collection's vector size, supports per-request `provider`/`model`/`dimensions`, reports the resolved path in each semantic response, and returns actionable errors when a provider key is missing or the returned vector length does not match the collection.
 - Adaptive colouring: **Color By** defaults to `auto`, sampling the loaded points and choosing the most informative payload key (for `discord_channel_logs` that is `channel`), with explicit `channel`, `channel_author`, and `author` options. Palette slots are assigned by cluster size so the largest groups get the most distinct hues, and clusters past the palette length shift hue and dim per lap instead of silently repeating a colour.
 - `time` colour mode paints points as a chronological `ts`/`timestamp` gradient with a dated legend ramp, and the Signal Inspector surfaces a chat message's **Posted By** author and channel directly under the point ID.
 - Chat-aware list rows: when a point has no `source_title`/`title`, the Outliers panel and Similar Signals now show `Author · Channel` instead of `Signal <uuid>`, and their meta lines fall back to `channel`/`author`.

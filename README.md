@@ -233,12 +233,14 @@ VECTORVIEW_REDIS_STREAM_KEY=vectorview.events
 VECTORVIEW_REDIS_STREAM_MAXLEN=20000
 
 # Semantic search embedding provider (auto, ollama, openrouter, openai)
+# auto reads embedding_provider/embedding_model from the collection payload,
+# then falls back to 3072→OpenRouter Gemini Embedding 2, 1536→OpenAI, else Ollama.
 VECTORVIEW_SEMANTIC_PROVIDER=auto
 VECTORVIEW_OLLAMA_URL=http://localhost:11434
 VECTORVIEW_EMBED_MODEL=nomic-embed-text
 OPENROUTER_API_KEY=
 VECTORVIEW_OPENROUTER_BASE_URL=https://openrouter.ai/api/v1
-VECTORVIEW_OPENROUTER_MODEL=google/gemini-embedding-2-preview
+VECTORVIEW_OPENROUTER_MODEL=google/gemini-embedding-2
 ```
 
 Environment variables override `.env` — works cleanly with Docker and systemd.
@@ -329,7 +331,14 @@ Signal Scanner turns the inspector into a neighborhood probe:
 - If vectors are named, VectorView can send a requested `vector_name`; otherwise it falls back to the first detected named vector key from the selected point payload.
 - `limit` defaults to `12` and is capped to `500` server-side.
 - If neighbors are returned by Qdrant but not present in the currently loaded point sample, they still appear in the Similar Signals list and are marked as outside the visible sample.
-- Search bar supports **KEYWORD** mode (`/api/search`) and **SEMANTIC** mode (`/api/semantic-search`). Semantic mode embeds the query with Ollama (`VECTORVIEW_OLLAMA_URL`, `VECTORVIEW_EMBED_MODEL`) and then runs nearest-neighbor search.
+- Search bar supports **KEYWORD** mode (`/api/search`) and **SEMANTIC** mode (`/api/semantic-search`). Semantic mode resolves an embedding provider per collection and then runs nearest-neighbor search:
+  - Per-request `provider`, `model`, and `dimensions` win.
+  - Otherwise a concrete `VECTORVIEW_SEMANTIC_PROVIDER` forces that provider.
+  - Otherwise collection payload `embedding_provider` / `embedding_model` / `embedding_dimensions` is used.
+  - Otherwise dimensions decide: 3072 → **Gemini Embedding 2 via OpenRouter** (`VECTORVIEW_OPENROUTER_MODEL`), 1536 → OpenAI, everything else → Ollama.
+  - Gemini Embedding 2 requests the collection's vector size through the OpenRouter `dimensions` field, so 768/1536/3072 collections all embed in one space.
+  - The returned vector length must match the collection or the request fails with an actionable error.
+  - Semantic responses include an `embedding` object (`provider`, `model`, `dimensions`) so the path used is visible.
 - Semantic mode supports cross-collection querying via `target_collection`: run the query from one active collection and project matches from another.
 
 ---
@@ -342,7 +351,7 @@ VectorView exposes a small REST API that the frontend uses — useful for script
 GET  /api/collections                                                             → list all Qdrant collections with metadata + projection readiness
 GET  /api/points?collection=X&limit=N&projection=pca|random|tsne|umap&vector_name=V&append_from=N&progress_id=token → full projection, cache-aware load, or incremental random append
 GET  /api/search?collection=X&q=term&limit=N&projection=pca|random|tsne|umap&vector_name=V                           → payload keyword search + Python worker reprojection (mixed-case payload key support)
-GET  /api/semantic-search?collection=X&target_collection=Y&q=term&limit=N&projection=pca|random|tsne|umap&vector_name=V → embed query text via Ollama; if target_collection is set, search in that collection and project its hits
+GET  /api/semantic-search?collection=X&target_collection=Y&q=term&limit=N&projection=pca|random|tsne|umap&vector_name=V&provider=auto&model=google/gemini-embedding-2&dimensions=3072 → embed the query (Gemini Embedding 2 via OpenRouter, OpenAI, or Ollama); if target_collection is set, search there and project its hits
 GET  /api/collections/{collection}/points/{point_id}/similar?limit=N              → nearest-neighbor top-K scan from selected point vector
 POST /api/collections/{collection}/points/{point_id}/similar                      → same as above (JSON body supports {"limit": N})
 GET  /api/collections/{collection}/points/{point_id}/similar-radius?radius=R&limit=N → cosine-threshold neighborhood scan

@@ -84,6 +84,10 @@ func TestEmbedQueryWithOpenRouter(t *testing.T) {
 			http.Error(w, "unexpected model", http.StatusBadRequest)
 			return
 		}
+		if req["dimensions"] != float64(3072) {
+			http.Error(w, "missing dimensions", http.StatusBadRequest)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"data": []map[string]interface{}{

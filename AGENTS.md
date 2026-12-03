@@ -60,15 +60,17 @@
   - `VECTORVIEW_SEMANTIC_PROVIDER` (default `auto`, supports `auto`, `ollama`, `openrouter`, `openai`)
   - `VECTORVIEW_OLLAMA_URL` (default `http://localhost:11434`)
   - `VECTORVIEW_EMBED_MODEL` (default `nomic-embed-text`)
-  - `OPENROUTER_API_KEY` / `VECTORVIEW_OPENROUTER_API_KEY` (for FrontPocket / 3072-dim embeddings)
-  - `VECTORVIEW_OPENROUTER_MODEL` (default `google/gemini-embedding-2-preview`)
+  - `OPENROUTER_API_KEY` / `VECTORVIEW_OPENROUTER_API_KEY` (required for Gemini Embedding 2 and any 3072-dim collection)
+  - `VECTORVIEW_OPENROUTER_BASE_URL` (default `https://openrouter.ai/api/v1`)
+  - `VECTORVIEW_OPENROUTER_MODEL` (default `google/gemini-embedding-2`)
   - `VECTORVIEW_FRONTPOCKET_LIVE` (default `true`)
   - `VECTORVIEW_FRONTPOCKET_COLLECTIONS` (default `frontpocket_memory,minddrill_research_thoughts,minddrill_chat_memory,fp_reflections`)
 
 ## Architecture and Data Flow
 
 ### High-level shape
-- `main.go`: startup, Qdrant HTTP client, projection worker process management, caches, embeddings, static embed.
+- `main.go`: startup, Qdrant HTTP client, projection worker process management, caches, embedding providers, static embed.
+- `embedding.go`: semantic-search provider/model/dimension resolution and validation.
 - `config.go`: environment parsing, startup config report, projection-worker probe.
 - `server.go`: `server` struct, route table, and one method per API route.
 - `tests/test_pca_gpu.py`: projection-worker test suite.
@@ -105,7 +107,7 @@
 - `compressionMiddleware` gzips API and static responses (skips SSE/ws, HEAD, Range, and 204/304); `staticFileHandler` adds immutable cache headers for `/vendor` and `/fonts`.
 - The collection catalog is probed in parallel (8 workers) and cached for `VECTORVIEW_COLLECTIONS_TTL_SECONDS`; the 64-point vector scroll only runs when the collection config does not report a dense vector size.
 - Keyword search uses Qdrant `scroll` + `filter.should` over multiple payload keys and case variants across meta_bridge and FrontPocket fields.
-- Semantic search auto-detects embedding provider and model per collection (OpenRouter for FrontPocket 3072 dims, Ollama for meta_bridge 768 dims, OpenAI for 1536 dims).
+- Semantic search resolves provider/model per collection (`embedding.go`): per-request `provider`/`model`/`dimensions` wins, then a concrete `VECTORVIEW_SEMANTIC_PROVIDER`, then payload `embedding_provider`/`embedding_model`/`embedding_dimensions`, then dimensions (3072 → OpenRouter Gemini Embedding 2, 1536 → OpenAI, else Ollama). OpenRouter requests pin `dimensions` to the collection vector size; a returned vector whose length differs from the collection fails with an actionable error. Responses include an `embedding` metadata object.
 - `/api/highlight` (`POST`) stores in-memory highlight events (`ids`, optional `focus_id`) per collection for UI polling.
 - `/api/collections` includes projection status fields (`projection_ready`, `projection_note`) by probing sample vectors.
 - Frontend clustering color key is resolved per load: `Color By` defaults to `auto`, which samples the loaded points and keeps the first field with ≥60% coverage and 3-12 distinct values (`source` chain, then `channel`, `speaker`, `author`, `memory_kind`, `source_type`, `type`, `ai_model`, `project`, `strategy`). `time` is a special mode that bypasses clusters and paints `ts`/`timestamp` as a gradient.
@@ -128,8 +130,10 @@
 4. If you changed Python worker behavior, also run at least one end-to-end manual check via `make run` against a live Qdrant collection.
 
 ## File Map
-- `main.go` — server + API + inline PCA + embed
+- `main.go` — server + API + inline PCA + embedding providers
+- `embedding.go` — embedding provider/model/dimension resolution
 - `main_test.go` — unit tests for collection detection, embeddings, and projection
+- `embedding_test.go` — embedding provider resolution and dimension validation tests
 - `server_test.go` — handler tests against a fake Qdrant
 - `config.go` / `server.go` — configuration, route table, and handler methods
 - `Dockerfile` / `compose.yaml` — container image (app + Qdrant) and healthcheck

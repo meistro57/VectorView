@@ -90,7 +90,7 @@ func loadConfig() config {
 		ollamaURL:                strings.TrimSpace(envOr("VECTORVIEW_OLLAMA_URL", envOr("OLLAMA_BASE_URL", "http://localhost:11434"))),
 		openrouterBaseURL:        strings.TrimSpace(envOr("VECTORVIEW_OPENROUTER_BASE_URL", envOr("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"))),
 		openrouterKey:            strings.TrimSpace(envOr("VECTORVIEW_OPENROUTER_API_KEY", os.Getenv("OPENROUTER_API_KEY"))),
-		openrouterModel:          strings.TrimSpace(envOr("VECTORVIEW_OPENROUTER_MODEL", envOr("OPENROUTER_EMBEDDING_MODEL", "google/gemini-embedding-2-preview"))),
+		openrouterModel:          strings.TrimSpace(envOr("VECTORVIEW_OPENROUTER_MODEL", envOr("OPENROUTER_EMBEDDING_MODEL", "google/gemini-embedding-2"))),
 		openaiBaseURL:            strings.TrimSpace(envOr("VECTORVIEW_OPENAI_BASE_URL", envOr("OPENAI_BASE_URL", "https://api.openai.com/v1"))),
 		openaiKey:                strings.TrimSpace(envOr("VECTORVIEW_OPENAI_API_KEY", os.Getenv("OPENAI_API_KEY"))),
 		openaiModel:              strings.TrimSpace(envOr("VECTORVIEW_OPENAI_MODEL", envOr("OPENAI_EMBEDDING_MODEL", "text-embedding-3-small"))),
@@ -301,10 +301,12 @@ func logConfigReport(ctx context.Context, cfg config, app *server) int {
 		log.Printf("   Ollama: reachable at %s (model %s)", cfg.ollamaURL, cfg.embedModel)
 	}
 	if cfg.openrouterKey == "" {
-		warn("OPENROUTER_API_KEY missing - 3072-dim FrontPocket collections cannot be embedded")
+		warn("OPENROUTER_API_KEY missing - Gemini Embedding 2 (OpenRouter) disabled; 3072-dim collections cannot be embedded")
+	} else {
+		log.Printf("   OpenRouter: configured at %s (Gemini Embedding 2 model %s)", cfg.openrouterBaseURL, cfg.openrouterModel)
 	}
 	if cfg.openaiKey == "" {
-		log.Printf("   OpenAI: no key (1536-dim collections fall back to Ollama)")
+		log.Printf("   OpenAI: no key (1536-dim collections require OPENAI_API_KEY)")
 	}
 	return warnings
 }
