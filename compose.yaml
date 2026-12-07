@@ -14,7 +14,9 @@ services:
         INSTALL_EXTRAS: ""
     restart: unless-stopped
     ports:
-      - "7433:7433"
+      # Published on loopback only. To reach VectorView from other machines,
+      # set VECTORVIEW_TOKEN and change this to "7433:7433".
+      - "127.0.0.1:7433:7433"
     environment:
       QDRANT_URL: http://qdrant:6333
       QDRANT_API_KEY: ""

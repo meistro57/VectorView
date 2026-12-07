@@ -22,6 +22,7 @@ def log(msg):
 def fetch_points(collection, limit, qdrant_url):
     """Scroll all points from Qdrant with vectors."""
     import urllib.error
+    import urllib.parse
     import urllib.request
 
     all_points = []
@@ -39,7 +40,7 @@ def fetch_points(collection, limit, qdrant_url):
             body["offset"] = offset
 
         data = json.dumps(body).encode()
-        url = f"{qdrant_url}/collections/{collection}/points/scroll"
+        url = f"{qdrant_url}/collections/{urllib.parse.quote(collection, safe='')}/points/scroll"
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["api-key"] = api_key

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -20,6 +21,9 @@ type config struct {
 	qdrantURL            string
 	qdrantKey            string
 	port                 string
+	host                 string
+	allowOpenBind        bool
+	corsOrigins          []string
 	authToken            string
 	maxPoints            int
 	defaultCollection    string
@@ -71,6 +75,9 @@ func loadConfig() config {
 		qdrantURL:                strings.TrimSpace(envOr("QDRANT_URL", "http://localhost:6333")),
 		qdrantKey:                os.Getenv("QDRANT_API_KEY"),
 		port:                     envOr("VECTORVIEW_PORT", "7433"),
+		host:                     strings.TrimSpace(envOr("VECTORVIEW_HOST", "127.0.0.1")),
+		allowOpenBind:            envBool("VECTORVIEW_ALLOW_OPEN_BIND", false),
+		corsOrigins:              envList("VECTORVIEW_CORS_ORIGINS", ""),
 		authToken:                strings.TrimSpace(os.Getenv("VECTORVIEW_TOKEN")),
 		maxPoints:                envInt("VECTORVIEW_MAX_POINTS", 2000),
 		defaultCollection:        envOr("VECTORVIEW_DEFAULT_COLLECTION", envOr("QDRANT_COLLECTION", defaultCollection)),
@@ -272,6 +279,8 @@ func logConfigReport(ctx context.Context, cfg config, app *server) int {
 	log.Printf("   Cache: %s (ttl=%ds, max=%dMB)", strings.Join(app.cacheLabels, ", "), cfg.cacheTTLSeconds, cfg.cacheMaxMB)
 	log.Printf("   Projection: %d slots, %ds queue wait, inline fallback <= %d points", app.projections.capacity(), int(app.projections.queueTimeout.Seconds()), app.inlinePCAFallbackMax)
 	log.Printf("   Auth: %s", authState(cfg.authToken))
+	log.Printf("   Listen: %s (%s)", net.JoinHostPort(cfg.host, cfg.port), bindState(cfg.host))
+	log.Printf("   Cross-origin: %s", corsState(cfg.corsOrigins))
 
 	probeCtx, probeCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer probeCancel()
