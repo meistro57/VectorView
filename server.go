@@ -80,6 +80,9 @@ type server struct {
 	streamMaxEventsPerSecond int
 	wsPingSeconds            int
 
+	origins  *originPolicy
+	upgrader *websocket.Upgrader
+
 	semanticProvider  string
 	embedModel        string
 	ollamaURL         string
@@ -127,6 +130,8 @@ func buildServer(cfg config) (*server, error) {
 		log.Printf("Redis stream recorder disabled: %v", err)
 	}
 
+	origins := newOriginPolicy(cfg.corsOrigins)
+
 	return &server{
 		q:                        newQdrant(cfg.qdrantURL, cfg.qdrantKey),
 		pointsCache:              pointsCache,
@@ -146,6 +151,8 @@ func buildServer(cfg config) (*server, error) {
 		streamReplayDefault:      cfg.streamReplayDefault,
 		streamMaxEventsPerSecond: cfg.streamMaxEventsPerSecond,
 		wsPingSeconds:            cfg.wsPingSeconds,
+		origins:                  origins,
+		upgrader:                 newWebsocketUpgrader(origins),
 		semanticProvider:         cfg.semanticProvider,
 		embedModel:               cfg.embedModel,
 		ollamaURL:                cfg.ollamaURL,
@@ -281,7 +288,6 @@ func (s *server) handleStream(w http.ResponseWriter, r *http.Request) {
 		maxEventsPerSecond = 1
 	}
 
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -368,7 +374,11 @@ func (s *server) handleWS(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusMethodNotAllowed, errCodeMethodNotAllowed, "method not allowed")
 		return
 	}
-	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	upgrader := s.upgrader
+	if upgrader == nil {
+		upgrader = newWebsocketUpgrader(s.origins)
+	}
+	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
@@ -414,6 +424,9 @@ func (s *server) handleHighlight(w http.ResponseWriter, r *http.Request) {
 		collection := strings.TrimSpace(req.Collection)
 		if collection == "" {
 			collection = s.defaultCollection
+		}
+		if !requireCollection(w, collection) {
+			return
 		}
 		ids := make([]interface{}, 0, len(req.IDs))
 		for _, id := range req.IDs {
@@ -473,6 +486,9 @@ func (s *server) handlePoints(w http.ResponseWriter, r *http.Request) {
 	if collection == "" {
 		collection = s.defaultCollection
 	}
+	if !requireCollection(w, collection) {
+		return
+	}
 	limit := s.maxPoints
 	if ls := r.URL.Query().Get("limit"); ls != "" {
 		if lv, err := strconv.Atoi(ls); err == nil && lv > 0 {
@@ -528,7 +544,7 @@ func (s *server) handlePoints(w http.ResponseWriter, r *http.Request) {
 		if base, ok, err := s.pointsCache.Get(r.Context(), baseKey); err == nil && ok && base != nil && len(base.Points) == appendFrom {
 			deltaRaw, err := s.q.fetchPointsWindow(r.Context(), collection, appendFrom, limit-appendFrom)
 			if err == nil {
-				deltaResp, err := runProjectionOnPoints(r.Context(), s.python, deltaRaw, projectionMethod, vectorName)
+				deltaResp, err := runProjectionOnPoints(r.Context(), s.projections, s.python, deltaRaw, projectionMethod, vectorName)
 				if err == nil {
 					mergedPoints := make([]PointData, 0, len(base.Points)+len(deltaResp.Points))
 					mergedPoints = append(mergedPoints, base.Points...)
@@ -557,7 +573,7 @@ func (s *server) handlePoints(w http.ResponseWriter, r *http.Request) {
 	log.Printf("→ /api/points collection=%s limit=%d projection=%s vector=%q", collection, limit, projectionMethod, vectorName)
 	workerCtx := context.WithoutCancel(r.Context())
 	resp, err := s.flights.do(cacheKey, func() (PointsResponse, error) {
-		return runGPUPCA(workerCtx, s.python, report, collection, limit, s.qdrantURL, projectionMethod, vectorName, progressID)
+		return runGPUPCA(workerCtx, s.projections, s.python, report, collection, limit, s.qdrantURL, projectionMethod, vectorName, progressID)
 	})
 	if err != nil {
 		if fallback, ok := s.inlineProjection(r.Context(), collection, limit, projectionMethod, vectorName); ok {
@@ -631,6 +647,9 @@ func (s *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if collection == "" {
 		collection = s.defaultCollection
 	}
+	if !requireCollection(w, collection) {
+		return
+	}
 	queryStr := r.URL.Query().Get("q")
 	limit := 500
 	if lv, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && lv > 0 {
@@ -683,7 +702,7 @@ func (s *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	raw, status, err := s.q.do(r.Context(), http.MethodPost,
-		"/collections/"+collection+"/points/scroll", sreq)
+		collectionPath(collection, "/points/scroll"), sreq)
 	if err != nil {
 		writeServerError(w, http.StatusInternalServerError, errCodeQdrant, "search request failed", err)
 		return
@@ -707,7 +726,7 @@ func (s *server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	keySearch := fmt.Sprintf("search:%s:%s:%d:%s:%q", collection, projectionMethod, limit, vectorName, queryStr)
 	workerCtx := context.WithoutCancel(r.Context())
 	resp, err := s.flights.do(keySearch, func() (PointsResponse, error) {
-		return runProjectionOnPoints(workerCtx, s.python, pts, projectionMethod, vectorName)
+		return runProjectionOnPoints(workerCtx, s.projections, s.python, pts, projectionMethod, vectorName)
 	})
 	if err != nil {
 		writeProjectionError(w, err)
@@ -726,6 +745,9 @@ func (s *server) handleSemanticSearch(w http.ResponseWriter, r *http.Request) {
 	targetCollection := strings.TrimSpace(r.URL.Query().Get("target_collection"))
 	if targetCollection == "" {
 		targetCollection = sourceCollection
+	}
+	if !requireCollection(w, sourceCollection) || !requireCollection(w, targetCollection) {
+		return
 	}
 	queryStr := strings.TrimSpace(r.URL.Query().Get("q"))
 	if queryStr == "" {
@@ -793,7 +815,7 @@ func (s *server) handleSemanticSearch(w http.ResponseWriter, r *http.Request) {
 		WithVectors: true,
 	}
 	raw, status, err := s.q.do(r.Context(), http.MethodPost,
-		"/collections/"+targetCollection+"/points/search", sreq)
+		collectionPath(targetCollection, "/points/search"), sreq)
 	if err != nil {
 		writeServerError(w, http.StatusInternalServerError, errCodeQdrant, "semantic search request failed", err)
 		return
@@ -813,7 +835,7 @@ func (s *server) handleSemanticSearch(w http.ResponseWriter, r *http.Request) {
 	keySemantic := fmt.Sprintf("semantic:%s:%s:%s:%d:%d:%s:%q", targetCollection, plan.Provider, plan.Model, plan.Dims, limit, vectorName, queryStr)
 	workerCtx := context.WithoutCancel(r.Context())
 	resp, err := s.flights.do(keySemantic, func() (PointsResponse, error) {
-		return runProjectionOnPoints(workerCtx, s.python, searchRes.Result, projectionMethod, vectorName)
+		return runProjectionOnPoints(workerCtx, s.projections, s.python, searchRes.Result, projectionMethod, vectorName)
 	})
 	if err != nil {
 		writeProjectionError(w, err)
@@ -840,6 +862,9 @@ func (s *server) handlePointDetail(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, errCodeBadRequest, "collection and point_id are required")
 		return
 	}
+	if !requireCollection(w, collection) {
+		return
+	}
 
 	point, err := s.q.getPointByID(r.Context(), collection, pointID)
 	if err != nil {
@@ -864,6 +889,9 @@ func (s *server) handleSimilar(w http.ResponseWriter, r *http.Request) {
 	pointID := strings.TrimSpace(r.PathValue("point_id"))
 	if collection == "" || pointID == "" {
 		writeJSONError(w, http.StatusBadRequest, errCodeBadRequest, "collection and point_id are required")
+		return
+	}
+	if !requireCollection(w, collection) {
 		return
 	}
 
@@ -897,7 +925,7 @@ func (s *server) handleSimilar(w http.ResponseWriter, r *http.Request) {
 		WithPayload: true,
 	}
 	raw, status, err := s.q.do(r.Context(), http.MethodPost,
-		"/collections/"+collection+"/points/search", sreq)
+		collectionPath(collection, "/points/search"), sreq)
 	if err != nil {
 		writeServerError(w, http.StatusInternalServerError, errCodeQdrant, "similarity search failed", err)
 		return
@@ -948,6 +976,9 @@ func (s *server) handleSimilarRadius(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, errCodeBadRequest, "collection and point_id are required")
 		return
 	}
+	if !requireCollection(w, collection) {
+		return
+	}
 
 	radius, err := parseSimilarityRadius(r, 0.92)
 	if err != nil {
@@ -984,7 +1015,7 @@ func (s *server) handleSimilarRadius(w http.ResponseWriter, r *http.Request) {
 		ScoreThreshold: &radius,
 	}
 	raw, status, err := s.q.do(r.Context(), http.MethodPost,
-		"/collections/"+collection+"/points/search", sreq)
+		collectionPath(collection, "/points/search"), sreq)
 	if err != nil {
 		writeServerError(w, http.StatusInternalServerError, errCodeQdrant, "radius search failed", err)
 		return

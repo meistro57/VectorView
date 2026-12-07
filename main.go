@@ -28,7 +28,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/gorilla/websocket"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -423,7 +422,6 @@ type loadProgress struct {
 type progressReporter func(progressID string, progress loadProgress)
 
 var highlightEvents sync.Map
-var wsUpgrader = websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
 
 // defaultCollection is the fallback when a request doesn't specify ?collection=.
 // Change this in one spot rather than chasing fallbacks across handlers.
@@ -761,8 +759,6 @@ func (g *projectionGuard) release() {
 	<-g.slots
 }
 
-var projections = newProjectionGuard(defaultProjectionSlots(), defaultProjectionQueueTimeout())
-
 type projectionFlight struct {
 	done chan struct{}
 	resp PointsResponse
@@ -806,8 +802,6 @@ func (g *projectionFlights) do(key string, fn func() (PointsResponse, error)) (P
 	}()
 	return flight.resp, flight.err
 }
-
-var projectionInFlight = newProjectionFlights()
 
 // ── Qdrant client ─────────────────────────────────────────────────────────────
 
@@ -862,7 +856,7 @@ func (q *qdrantClient) listCollections(ctx context.Context) ([]string, error) {
 }
 
 func (q *qdrantClient) collectionMeta(ctx context.Context, name string) (CollectionMeta, error) {
-	raw, _, err := q.do(ctx, http.MethodGet, "/collections/"+name, nil)
+	raw, _, err := q.do(ctx, http.MethodGet, collectionPath(name, ""), nil)
 	if err != nil {
 		return CollectionMeta{}, err
 	}
@@ -881,7 +875,7 @@ func (q *qdrantClient) collectionMeta(ctx context.Context, name string) (Collect
 
 func (q *qdrantClient) collectionProjectionStatus(ctx context.Context, name string) (bool, string) {
 	req := scrollRequest{Limit: 64, WithPayload: false, WithVectors: true}
-	raw, status, err := q.do(ctx, http.MethodPost, "/collections/"+name+"/points/scroll", req)
+	raw, status, err := q.do(ctx, http.MethodPost, collectionPath(name, "/points/scroll"), req)
 	if err != nil {
 		return false, err.Error()
 	}
@@ -908,7 +902,7 @@ func (q *qdrantClient) detectCollectionEmbedding(ctx context.Context, collection
 		dims = int(meta.VectorSize)
 	}
 	req := scrollRequest{Limit: 1, WithPayload: true, WithVectors: false}
-	raw, status, err := q.do(ctx, http.MethodPost, "/collections/"+collection+"/points/scroll", req)
+	raw, status, err := q.do(ctx, http.MethodPost, collectionPath(collection, "/points/scroll"), req)
 	if err != nil || status >= 400 {
 		return "", "", dims
 	}
@@ -948,7 +942,7 @@ func (q *qdrantClient) getPointByID(ctx context.Context, collection, pointID str
 			WithPayload: true,
 			WithVector:  true,
 		}
-		raw, status, err := q.do(ctx, http.MethodPost, "/collections/"+collection+"/points", req)
+		raw, status, err := q.do(ctx, http.MethodPost, collectionPath(collection, "/points"), req)
 		if err != nil {
 			lastErr = err
 			continue
@@ -992,7 +986,7 @@ func (q *qdrantClient) fetchPointsWindow(ctx context.Context, collection string,
 			WithVectors: true,
 			Offset:      offset,
 		}
-		raw, status, err := q.do(ctx, http.MethodPost, "/collections/"+collection+"/points/scroll", req)
+		raw, status, err := q.do(ctx, http.MethodPost, collectionPath(collection, "/points/scroll"), req)
 		if err != nil {
 			return nil, err
 		}
@@ -1572,18 +1566,18 @@ func startRedisTelemetryBridge(ctx context.Context, redisURL, channel string, hu
 }
 
 // runGPUPCA calls pca_gpu.py and returns projected points response
-func runGPUPCA(parent context.Context, python string, report progressReporter, collection string, limit int, qdrantURL, projectionMethod, vectorName, progressID string) (PointsResponse, error) {
+func runGPUPCA(parent context.Context, guard *projectionGuard, python string, report progressReporter, collection string, limit int, qdrantURL, projectionMethod, vectorName, progressID string) (PointsResponse, error) {
 	py := python
 	script := pcaScript()
 
 	log.Printf("GPU PCA: %s %s %s %d %s", py, script, collection, limit, qdrantURL)
 	report(progressID, loadProgress{Loaded: 0, Limit: limit, Percent: 0, Status: "starting", Done: false})
 
-	if err := projections.acquire(parent); err != nil {
+	if err := guard.acquire(parent); err != nil {
 		report(progressID, loadProgress{Loaded: 0, Limit: limit, Percent: 0, Status: "failed", Done: true, Error: err.Error()})
 		return PointsResponse{}, err
 	}
-	defer projections.release()
+	defer guard.release()
 
 	ctx, cancel := context.WithTimeout(parent, 10*time.Minute)
 	defer cancel()
@@ -1661,14 +1655,14 @@ func runGPUPCA(parent context.Context, python string, report progressReporter, c
 	return resp, nil
 }
 
-func runProjectionOnPoints(parent context.Context, python string, points []QPoint, projectionMethod, vectorName string) (PointsResponse, error) {
+func runProjectionOnPoints(parent context.Context, guard *projectionGuard, python string, points []QPoint, projectionMethod, vectorName string) (PointsResponse, error) {
 	py := python
 	script := pcaScript()
 
-	if err := projections.acquire(parent); err != nil {
+	if err := guard.acquire(parent); err != nil {
 		return PointsResponse{}, err
 	}
-	defer projections.release()
+	defer guard.release()
 
 	ctx, cancel := context.WithTimeout(parent, 5*time.Minute)
 	defer cancel()
@@ -1729,6 +1723,7 @@ const (
 	errCodeNotFound         = "not_found"
 	errCodeMethodNotAllowed = "method_not_allowed"
 	errCodeUnauthorized     = "unauthorized"
+	errCodeForbidden        = "forbidden"
 	errCodeInternal         = "internal"
 	errCodeQdrant           = "qdrant_unreachable"
 	errCodeProvider         = "provider_unavailable"
@@ -1990,15 +1985,18 @@ func main() {
 		startRedisTelemetryBridge(streamCtx, cfg.redisURL, cfg.redisTelemetryChannel, app.hub)
 	}
 
-	addr := ":" + cfg.port
-	log.Printf("🚀 VectorView running → http://localhost%s", addr)
+	if err := checkBindSafety(cfg.host, cfg.authToken, cfg.allowOpenBind); err != nil {
+		log.Fatalf("bind: %v", err)
+	}
+	addr := net.JoinHostPort(cfg.host, cfg.port)
+	log.Printf("🚀 VectorView running → http://%s", net.JoinHostPort(displayHost(cfg.host), cfg.port))
 	if warnings := logConfigReport(streamCtx, cfg, app); warnings > 0 && cfg.strictConfig {
 		log.Fatalf("Strict config: %d warning(s) — refusing to start (unset VECTORVIEW_STRICT_CONFIG to continue)", warnings)
 	}
 
 	httpSrv := &http.Server{
 		Addr:              addr,
-		Handler:           compressionMiddleware(newAuthMiddleware(cfg.authToken, mux)),
+		Handler:           compressionMiddleware(corsMiddleware(app.origins, newAuthMiddleware(cfg.authToken, mux))),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       120 * time.Second,
@@ -2343,6 +2341,15 @@ func goSqrt(x float64) float64 {
 	return z
 }
 
+// displayHost turns a listen host into something clickable in the startup log.
+func displayHost(host string) string {
+	switch strings.TrimSpace(host) {
+	case "", "0.0.0.0", "::":
+		return "localhost"
+	}
+	return host
+}
+
 func envOr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
@@ -2350,7 +2357,9 @@ func envOr(key, def string) string {
 	return def
 }
 
+// setCORS only sets the JSON content type now. Cross-origin access is decided
+// centrally by corsMiddleware (security.go); handlers no longer hand out
+// Access-Control-Allow-Origin: * individually.
 func setCORS(w http.ResponseWriter) {
-	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Content-Type", "application/json")
 }

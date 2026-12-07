@@ -184,6 +184,16 @@ QDRANT_API_KEY=
 # Port VectorView serves on
 VECTORVIEW_PORT=7433
 
+# Interface to listen on. Default 127.0.0.1 = this machine only.
+# Use 0.0.0.0 to serve the LAN; that requires VECTORVIEW_TOKEN unless
+# VECTORVIEW_ALLOW_OPEN_BIND=true (only do that behind your own network controls).
+VECTORVIEW_HOST=127.0.0.1
+VECTORVIEW_ALLOW_OPEN_BIND=false
+
+# Browser origins (besides VectorView's own UI) allowed to call /api/*.
+# Comma-separated, e.g. http://localhost:5173. "*" allows any site (not recommended).
+VECTORVIEW_CORS_ORIGINS=
+
 # Max points pulled per collection
 # PCA is O(n × dim) — keep this sane for large collections
 VECTORVIEW_MAX_POINTS=2000

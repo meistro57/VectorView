@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+- Collection names are now path-escaped before they are put into Qdrant URLs (Go and `pca_gpu.py`), and handlers reject names containing `/ \ ? # %` or control characters with a 400. Previously a crafted `collection` value such as `name/points/delete?wait=true#` could redirect a request to a different Qdrant endpoint.
+- VectorView listens on `127.0.0.1` by default (`VECTORVIEW_HOST`). Binding to any other interface without `VECTORVIEW_TOKEN` refuses to start unless `VECTORVIEW_ALLOW_OPEN_BIND=true`. The Docker image sets both for the container's own interface, and `compose.yaml` now publishes on `127.0.0.1` only.
+- `Access-Control-Allow-Origin: *` is gone. `/api/*` allows VectorView's own UI and server-side callers (no `Origin` header); other browser origins get a 403 unless listed in `VECTORVIEW_CORS_ORIGINS`. Cross-site subresource loads flagged by `Sec-Fetch-Site` are also blocked, preflights are answered before auth, and `/api/ws` checks the origin with the same policy.
+
+### Fixed
+- Projection workers now use the server's configured projection guard instead of a separate package global, so `/healthz` reports real in-use slots. Removed the unused `projectionInFlight` global.
+
 ### Added
 - Gemini Embedding 2 through OpenRouter is now a first-class query embedder. Auto mode resolves the provider per collection (request override → `VECTORVIEW_SEMANTIC_PROVIDER` → payload metadata → dimensions), pins the OpenRouter `dimensions` field to the collection's vector size, supports per-request `provider`/`model`/`dimensions`, reports the resolved path in each semantic response, and returns actionable errors when a provider key is missing or the returned vector length does not match the collection.
 - Adaptive colouring: **Color By** defaults to `auto`, sampling the loaded points and choosing the most informative payload key (for `discord_channel_logs` that is `channel`), with explicit `channel`, `channel_author`, and `author` options. Palette slots are assigned by cluster size so the largest groups get the most distinct hues, and clusters past the palette length shift hue and dim per lap instead of silently repeating a colour.
